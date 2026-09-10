@@ -102,6 +102,12 @@ Powered by AI
 ## 未发布组件
 
 
+### [条目页隐藏已收藏条目（改）](https://bgm.tv/dev/app/2346)
+
+
+统一按钮格式
+
+
 ### [喂shi警告！staff黑名单+高亮（改）](https://bgm.tv/dev/app/644)
 
 
