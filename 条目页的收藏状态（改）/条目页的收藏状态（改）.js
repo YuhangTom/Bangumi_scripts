@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         条目页的收藏状态
-// @version      v1.6.1
+// @version      v1.6.2
 // @include     /^https?:\/\/.*\/subject\/\d+\/?$/
 // @grant       
 // ==/UserScript==
@@ -400,9 +400,13 @@
             this.observeCollectBoxChanges();
         },
         updateCurrentInterestStatus: function() {
-            const interestNow = document.querySelector('#panelInterestWrapper .interest_now, .SidePanel .interest_now');
-            const sidePanel = document.querySelector('.SidePanel.png_bg');
-            if (!interestNow || !sidePanel) return;
+            const interestNow = document.querySelector(
+                '#panelInterestWrapper .interest_now, .SidePanel .interest_now'
+            );
+            if (!interestNow) return;
+
+            const sidePanel = interestNow.closest('.SidePanel.png_bg');
+            if (!sidePanel) return;
 
             if (this.updateTimer) clearTimeout(this.updateTimer);
             this.updateTimer = setTimeout(() => {

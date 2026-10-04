@@ -147,7 +147,7 @@ Powered by AI
 ### [条目页的收藏状态（改）](https://bgm.tv/dev/app/4575)
 
 
-bug修复，防止503 error
+bug修复，防止503 error，选择收藏盒
 
 
 ## 未发布油猴脚本
