@@ -1,2253 +1,406 @@
-// ==UserScript==
-// @name         首页格子按下集日期排序（改）
-// @namespace    bgm.rqpxfz
-// @version      3.0.0
-// @description  智能排序并按日期分组，默认聚合一个月前，排序方向可选
-// @author       konico
-// @include      /^https?://(bangumi\.tv|bgm\.tv|chii\.in)\/?$/
-// @run-at       document-end
-// ==/UserScript==
+(() => {
+    'use strict';
+    if (!['bgm.tv', 'bangumi.tv', 'chii.in'].includes(location.hostname) || location.pathname !== '/') return;
+    const instance = 'bgmDateSortGroupV310';
+    if (document.documentElement.dataset[instance]) return;
+    document.documentElement.dataset[instance] = '1';
 
-const castKeyword = '首播';
-const weekdayNames = ['日', '一', '二', '三', '四', '五', '六'];
+    const DEBUG = false;
+    const DAY = 86400000;
+    const weekdays = ['日', '一', '二', '三', '四', '五', '六'];
+    const titleStyle = 'clear:both;box-sizing:border-box;padding:2px 4px;font-weight:bold;background:rgba(128,128,128,0.2);border-radius:8px;margin:0 0 4px 0;text-align:center;border:none;outline:none;line-height:1.2;';
+    const aggregateLabels = {1:'一天前',2:'两天前',3:'三天前',4:'四天前',5:'五天前',6:'六天前',7:'一周前',14:'两周前',21:'三周前',30:'一个月前',60:'两个月前',90:'三个月前'};
+    const scrollOptions = [['off','关闭'],['today','置底今天'],['tomorrow','置底明天'],['dayAfterTomorrow','置底后天'],['topYesterday','置顶昨天'],['topToday','置顶今天'],['topTomorrow','置顶明天'],['topDayAfterTomorrow','置顶后天'],['afterThreeMonths','置顶未聚合']];
+    const scope = '#prgManagerMain, #cloumnSubjectInfo, #listWrapper';
+    const boxSelector = '#cloumnSubjectInfo > .infoWrapper_tv';
+    const panelSelector = '[id^="subjectPanel_"]';
+    const markerSelector = '[data-bgm-date-sort-marker]';
+    const memory = new Map();
+    const dateCache = new Map();
+    const formatterCache = new Map();
+    const stableOrder = new WeakMap();
+    let nextOrder = 0;
+    let timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || null;
+    let fixedOffset = -new Date().getTimezoneOffset();
+    let timezoneStarted = false, timezoneReady = false, hasScrolled = false;
+    let observer, layoutTimer = null;
+    let watchedTips = new Set();
+    const debug = (...args) => { if (DEBUG) console.debug('[日期排序分组]', ...args); };
 
-const TITLE_STYLE = 'clear:both;box-sizing:border-box;padding:2px 4px;font-weight:bold;' +
-    'background:rgba(128,128,128,0.2);border-radius:8px;' +
-    'margin:0 0 4px 0;text-align:center;border:none;outline:none;line-height:1.2;';
-
-const AGGREGATE_LABELS = {
-    1: '一天前', 2: '两天前', 3: '三天前', 4: '四天前', 5: '五天前', 6: '六天前',
-    7: '一周前', 14: '两周前', 21: '三周前',
-    30: '一个月前', 60: '两个月前', 90: '三个月前'
-};
-
-let groupEnabled = true;
-let listSortEnabled = true;
-let scrollTarget = 'off';
-let sortOrder = 'asc';
-let aggregateDays = 30;
-let hasScrolled = false;
-
-let accountTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || null;
-let accountFixedOffsetMinutes = -new Date().getTimezoneOffset();
-
-function isValidTimeZone(timeZone) {
-    if (!timeZone) return false;
-
-    try {
-        new Intl.DateTimeFormat('en-US', { timeZone }).format(new Date());
-        return true;
-    } catch (e) {
-        return false;
+    function readCookie(key, fallback = '') {
+        if (memory.has(key)) return memory.get(key);
+        try {
+            const entry = document.cookie.split(';').map(s => s.trim()).find(s => s.startsWith(key + '='));
+            if (entry) return decodeURIComponent(entry.slice(key.length + 1));
+        } catch (_) {}
+        return fallback;
     }
-}
 
-function parseOffsetMinutes(text) {
-    const match = (text || '').match(
-        /GMT\s*([+-])\s*(\d{1,2})(?::(\d{2}))?/i
-    );
+    function writeCookie(key, value) {
+        memory.set(key, String(value));
+        try {
+            document.cookie = `${key}=${encodeURIComponent(value)}; Max-Age=31536000; Path=/; SameSite=Lax${location.protocol === 'https:' ? '; Secure' : ''}`;
+        } catch (_) {}
+    }
 
-    if (!match) return null;
+    function validValue(key, fallback, options) {
+        const value = readCookie(key, fallback);
+        return options.includes(value) ? value : fallback;
+    }
 
-    const sign = match[1] === '-' ? -1 : 1;
-
-    return sign * (
-        parseInt(match[2], 10) * 60 +
-        parseInt(match[3] || '0', 10)
-    );
-}
-
-function resolveAccountTimeZone(selectedOption) {
-    const candidates = [
-        selectedOption.value,
-        selectedOption.getAttribute('data-timezone'),
-        selectedOption.getAttribute('data-time-zone'),
-        selectedOption.getAttribute('data-tz')
+    const settings = [
+        {title:'启用日期分组', name:'dateGroupEnabled', key:'date_group_enabled', defaultValue:'on', options:[['on','开启'],['off','关闭']]},
+        {title:'启用列表模式排序', name:'listSortEnabled', key:'list_sort_enabled', defaultValue:'on', options:[['on','开启'],['off','关闭']]},
+        {title:'排序方向', name:'sortOrder', key:'sort_order', defaultValue:'asc', options:[['asc','日期升序'],['desc','日期降序']]},
+        {title:'日期聚合（早于…）', name:'aggregateDays', key:'aggregate_days', defaultValue:'30', options:Object.entries(aggregateLabels)},
+        {title:'自动定位到日期', name:'scrollTarget', key:'scroll_target', defaultValue:'off', options:scrollOptions}
     ];
-
-    for (const candidate of candidates) {
-        if (isValidTimeZone(candidate)) {
-            return candidate;
-        }
-    }
-
-    const label = selectedOption.textContent || '';
-
-    const mappings = [
-        [/Hawaii/i, 'Pacific/Honolulu'],
-        [/Alaska/i, 'America/Anchorage'],
-        [/Pacific Time\s*\(US\s*&\s*Canada\)/i, 'America/Los_Angeles'],
-        [/Arizona/i, 'America/Phoenix'],
-        [/Mountain Time\s*\(US\s*&\s*Canada\)/i, 'America/Denver'],
-        [/Central Time\s*\(US\s*&\s*Canada\)/i, 'America/Chicago'],
-        [/Eastern Time\s*\(US\s*&\s*Canada\)/i, 'America/New_York'],
-        [/Atlantic Time\s*\(Canada\)/i, 'America/Halifax'],
-        [/Newfoundland/i, 'America/St_Johns'],
-        [/London|Edinburgh|Dublin|Lisbon|Western Europe Time/i, 'Europe/London'],
-        [/Brussels|Copenhagen|Madrid|Paris/i, 'Europe/Paris'],
-        [/Amsterdam|Berlin|Bern|Rome|Stockholm|Vienna/i, 'Europe/Berlin'],
-        [/Athens|Bucharest|Helsinki|Kyiv|Riga|Sofia|Tallinn|Vilnius/i, 'Europe/Helsinki'],
-        [/Adelaide/i, 'Australia/Adelaide'],
-        [/Canberra|Melbourne|Sydney/i, 'Australia/Sydney'],
-        [/Hobart/i, 'Australia/Hobart'],
-        [/Auckland|Wellington/i, 'Pacific/Auckland']
-    ];
-
-    for (const [pattern, timeZone] of mappings) {
-        if (
-            pattern.test(label) &&
-            isValidTimeZone(timeZone)
-        ) {
-            return timeZone;
-        }
-    }
-
-    return null;
-}
-
-async function initAccountTimeOffset() {
-    try {
-        const response = await fetch('/settings', {
-            credentials: 'same-origin',
-            cache: 'no-store'
-        });
-
-        if (!response.ok) {
-            throw new Error(`HTTP ${response.status}`);
-        }
-
-        const html = await response.text();
-
-        const doc = new DOMParser().parseFromString(
-            html,
-            'text/html'
-        );
-
-        const timezoneSelect =
-            Array.from(
-                doc.querySelectorAll('select')
-            ).find(select =>
-                Array.from(
-                    select.options
-                ).some(option =>
-                    /\(\s*GMT(?:\s*[+-]\s*\d{1,2}(?::\d{2})?)?\s*\)/i.test(
-                        option.textContent || ''
-                    )
-                )
-            );
-
-        if (!timezoneSelect) {
-            throw new Error(
-                'Timezone select not found'
-            );
-        }
-
-        const selectedOption =
-            timezoneSelect.querySelector(
-                'option[selected]'
-            ) ||
-            timezoneSelect.selectedOptions[0];
-
-        if (!selectedOption) {
-            throw new Error(
-                'Selected timezone option not found'
-            );
-        }
-
-        const offset =
-            parseOffsetMinutes(
-                selectedOption.textContent || ''
-            );
-
-        if (offset !== null) {
-            accountFixedOffsetMinutes =
-                offset;
-        }
-
-        accountTimeZone =
-            resolveAccountTimeZone(
-                selectedOption
-            );
-
-    } catch (e) {
-        console.warn(
-            '[Bangumi 日期排序分组] 无法读取账号时区，回退到浏览器时区。',
-            e
-        );
-    }
-}
-
-function getTimeZoneDateTimeParts(
-    date,
-    timeZone
-) {
-    const parts =
-        new Intl.DateTimeFormat(
-            'en-CA',
-            {
-                timeZone,
-                year: 'numeric',
-                month: '2-digit',
-                day: '2-digit',
-                hour: '2-digit',
-                minute: '2-digit',
-                second: '2-digit',
-                hourCycle: 'h23'
-            }
-        ).formatToParts(date);
-
-    const values = {};
-
-    for (const part of parts) {
-        if (part.type !== 'literal') {
-            values[part.type] =
-                part.value;
-        }
-    }
-
-    return {
-        year:
-            parseInt(
-                values.year,
-                10
-            ),
-        month:
-            parseInt(
-                values.month,
-                10
-            ) - 1,
-        day:
-            parseInt(
-                values.day,
-                10
-            ),
-        hour:
-            parseInt(
-                values.hour,
-                10
-            ),
-        minute:
-            parseInt(
-                values.minute,
-                10
-            ),
-        second:
-            parseInt(
-                values.second,
-                10
-            )
-    };
-}
-
-function getTimeZoneOffsetMinutes(
-    date,
-    timeZone
-) {
-    const p =
-        getTimeZoneDateTimeParts(
-            date,
-            timeZone
-        );
-
-    const localAsUtc =
-        Date.UTC(
-            p.year,
-            p.month,
-            p.day,
-            p.hour,
-            p.minute,
-            p.second
-        );
-
-    return Math.round(
-        (
-            localAsUtc -
-            date.getTime()
-        ) /
-        60000
-    );
-}
-
-function createDateInAccountTimezone(
-    year,
-    month,
-    day,
-    hour = 0,
-    minute = 0,
-    second = 0
-) {
-    const wallTime =
-        Date.UTC(
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second
-        );
-
-    if (!accountTimeZone) {
-        return new Date(
-            wallTime -
-            accountFixedOffsetMinutes *
-            60 *
-            1000
-        );
-    }
-
-    let date =
-        new Date(wallTime);
-
-    let offset =
-        getTimeZoneOffsetMinutes(
-            date,
-            accountTimeZone
-        );
-
-    for (
-        let i = 0;
-        i < 3;
-        i++
-    ) {
-        const nextDate =
-            new Date(
-                wallTime -
-                offset *
-                60 *
-                1000
-            );
-
-        const nextOffset =
-            getTimeZoneOffsetMinutes(
-                nextDate,
-                accountTimeZone
-            );
-
-        date = nextDate;
-
-        if (
-            nextOffset === offset
-        ) {
-            break;
-        }
-
-        offset = nextOffset;
-    }
-
-    return date;
-}
-
-function parseDateInAccountTimezone(
-    dateStr
-) {
-    const text =
-        dateStr.trim();
-
-    const match =
-        text.match(
-            /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
-        );
-
-    if (match) {
-        return createDateInAccountTimezone(
-            parseInt(
-                match[1],
-                10
-            ),
-            parseInt(
-                match[2],
-                10
-            ) - 1,
-            parseInt(
-                match[3],
-                10
-            ),
-            parseInt(
-                match[4] || '0',
-                10
-            ),
-            parseInt(
-                match[5] || '0',
-                10
-            ),
-            parseInt(
-                match[6] || '0',
-                10
-            )
-        );
-    }
-
-    return new Date(text);
-}
-
-function getAccountDateParts(
-    date
-) {
-    if (accountTimeZone) {
-        const p =
-            getTimeZoneDateTimeParts(
-                date,
-                accountTimeZone
-            );
-
-        return {
-            year: p.year,
-            month: p.month,
-            day: p.day,
-            weekday:
-                new Date(
-                    Date.UTC(
-                        p.year,
-                        p.month,
-                        p.day
-                    )
-                ).getUTCDay()
-        };
-    }
-
-    const shifted =
-        new Date(
-            date.getTime() +
-            accountFixedOffsetMinutes *
-            60 *
-            1000
-        );
-
-    return {
-        year:
-            shifted.getUTCFullYear(),
-        month:
-            shifted.getUTCMonth(),
-        day:
-            shifted.getUTCDate(),
-        weekday:
-            shifted.getUTCDay()
-    };
-}
-
-function getAccountStartOfDay(
-    date,
-    dayOffset = 0
-) {
-    const p =
-        getAccountDateParts(
-            date
-        );
-
-    const calendarDate =
-        new Date(
-            Date.UTC(
-                p.year,
-                p.month,
-                p.day +
-                dayOffset
-            )
-        );
-
-    return createDateInAccountTimezone(
-        calendarDate.getUTCFullYear(),
-        calendarDate.getUTCMonth(),
-        calendarDate.getUTCDate()
-    );
-}
-
-if (!Date.prototype.addHours) {
-    Date.prototype.addHours =
-        function (h) {
-            this.setHours(
-                this.getHours() +
-                h
-            );
-
-            return this;
-        };
-}
-
-if (!window.localStorage) {
-    Object.defineProperty(
-        window,
-        'localStorage',
-        new (function () {
-            var aKeys = [];
-            var oStorage = {};
-
-            Object.defineProperty(
-                oStorage,
-                'getItem',
-                {
-                    value:
-                        function (sKey) {
-                            return (
-                                this[sKey] ||
-                                null
-                            );
-                        },
-                    writable: false,
-                    configurable: false,
-                    enumerable: false
-                }
-            );
-
-            Object.defineProperty(
-                oStorage,
-                'key',
-                {
-                    value:
-                        function (nKeyId) {
-                            return aKeys[
-                                nKeyId
-                            ];
-                        },
-                    writable: false,
-                    configurable: false,
-                    enumerable: false
-                }
-            );
-
-            Object.defineProperty(
-                oStorage,
-                'setItem',
-                {
-                    value:
-                        function (
-                            sKey,
-                            sValue
-                        ) {
-                            if (!sKey) {
-                                return;
-                            }
-
-                            document.cookie =
-                                escape(
-                                    sKey
-                                ) +
-                                '=' +
-                                escape(
-                                    sValue
-                                ) +
-                                '; expires=Tue, 19 Jan 2038 03:14:07 GMT; path=/';
-                        },
-                    writable: false,
-                    configurable: false,
-                    enumerable: false
-                }
-            );
-
-            Object.defineProperty(
-                oStorage,
-                'removeItem',
-                {
-                    value:
-                        function (
-                            sKey
-                        ) {
-                            if (!sKey) {
-                                return;
-                            }
-
-                            document.cookie =
-                                escape(
-                                    sKey
-                                ) +
-                                '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
-                        },
-                    writable: false,
-                    configurable: false,
-                    enumerable: false
-                }
-            );
-
-            Object.defineProperty(
-                oStorage,
-                'clear',
-                {
-                    value:
-                        function () {
-                            if (
-                                !aKeys.length
-                            ) {
-                                return;
-                            }
-
-                            for (
-                                var sKey
-                                in aKeys
-                            ) {
-                                document.cookie =
-                                    escape(
-                                        sKey
-                                    ) +
-                                    '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
-                            }
-                        },
-                    writable: false,
-                    configurable: false,
-                    enumerable: false
-                }
-            );
-
-            this.get =
-                function () {
-                    var iThisIndx;
-
-                    for (
-                        var sKey
-                        in oStorage
-                    ) {
-                        iThisIndx =
-                            aKeys.indexOf(
-                                sKey
-                            );
-
-                        if (
-                            iThisIndx === -1
-                        ) {
-                            oStorage.setItem(
-                                sKey,
-                                oStorage[
-                                sKey
-                                ]
-                            );
-                        } else {
-                            aKeys.splice(
-                                iThisIndx,
-                                1
-                            );
-                        }
-
-                        delete oStorage[
-                            sKey
-                        ];
-                    }
-
-                    for (
-                        aKeys;
-                        aKeys.length > 0;
-                        aKeys.splice(
-                            0,
-                            1
-                        )
-                    ) {
-                        oStorage.removeItem(
-                            aKeys[0]
-                        );
-                    }
-
-                    for (
-                        var aCouple,
-                        iKey,
-                        nIdx = 0,
-                        aCouples =
-                            document.cookie.split(
-                                /\s*;\s*/
-                            );
-                        nIdx <
-                        aCouples.length;
-                        nIdx++
-                    ) {
-                        aCouple =
-                            aCouples[
-                                nIdx
-                            ].split(
-                                /\s*=\s*/
-                            );
-
-                        if (
-                            aCouple.length > 1
-                        ) {
-                            oStorage[
-                                iKey =
-                                unescape(
-                                    aCouple[0]
-                                )
-                            ] =
-                                unescape(
-                                    aCouple[1]
-                                );
-
-                            aKeys.push(
-                                iKey
-                            );
-                        }
-                    }
-
-                    return oStorage;
-                };
-
-            this.configurable =
-                false;
-
-            this.enumerable =
-                true;
-        })()
-    );
-}
-
-(function (arr) {
-    arr.forEach(
-        function (item) {
-            if (
-                item.hasOwnProperty(
-                    'remove'
-                )
-            ) {
+    const config = Object.fromEntries(settings.map(s => [s.name, validValue(s.key, s.defaultValue, s.options.map(o => o[0]))]));
+
+    function registerConfig(attempt = 0) {
+        try {
+            const lib = typeof chiiLib !== 'undefined' ? chiiLib : null;
+            if (typeof lib?.ukagaka?.addPanelTab === 'function') {
+                lib.ukagaka.addPanelTab({tab:'date_sort_group', label:'日期排序分组', type:'options', config:settings.map(s => ({
+                    title:s.title, name:s.name, type:'radio', defaultValue:s.defaultValue,
+                    getCurrentValue:() => config[s.name],
+                    onChange(value) {
+                        value = String(value);
+                        if (!s.options.some(o => o[0] === value)) return;
+                        config[s.name] = value;
+                        writeCookie(s.key, value);
+                        scheduleLayout();
+                    },
+                    options:s.options.map(([value,label]) => ({value,label}))
+                }))});
+                debug('配置面板已注册');
                 return;
             }
+        } catch (e) { debug('配置面板暂不可用', e); }
+        if (attempt < 50) setTimeout(() => registerConfig(attempt + 1), 200);
+    }
 
-            Object.defineProperty(
-                item,
-                'remove',
-                {
-                    configurable: true,
-                    enumerable: true,
-                    writable: true,
+    function validZone(zone) {
+        if (!zone) return false;
+        try { new Intl.DateTimeFormat('en-US', {timeZone:zone}); return true; }
+        catch (_) { return false; }
+    }
 
-                    value:
-                        function remove() {
-                            if (
-                                this.parentNode
-                            ) {
-                                this.parentNode
-                                    .removeChild(
-                                        this
-                                    );
-                            }
-                        }
-                }
-            );
+    function zoneFromOption(option) {
+        for (const zone of [option.value, option.dataset.timezone, option.dataset.timeZone, option.dataset.tz]) {
+            if (validZone(zone)) return zone;
         }
-    );
-})([
-    Element.prototype,
-    CharacterData.prototype,
-    DocumentType.prototype
-]);
-
-function getDateFromRel(rel) {
-    const tip =
-        document.querySelector(
-            rel
-        ).querySelector(
-            'span.tip'
-        );
-
-    if (!tip) {
-        throw new Error(
-            'No tip'
-        );
-    }
-
-    const textNodes =
-        Array.from(
-            tip.childNodes
-        ).filter(
-            e =>
-                e.nodeType ===
-                Node.TEXT_NODE
-        );
-
-    const castText =
-        textNodes
-            .map(
-                e =>
-                    e.textContent
-            )
-            .filter(
-                t =>
-                    t.includes(
-                        castKeyword
-                    )
-            )[0];
-
-    if (!castText) {
-        throw new Error(
-            'No cast keyword'
-        );
-    }
-
-    const dateStr =
-        castText
-            .replace(
-                castKeyword +
-                ':',
-                ''
-            )
-            .trim();
-
-    const date =
-        parseDateInAccountTimezone(
-            dateStr
-        );
-
-    if (
-        isNaN(
-            date.getTime()
-        )
-    ) {
-        throw new Error(
-            'Invalid date'
-        );
-    }
-
-    return date;
-}
-
-function formatGroupLabel(
-    date,
-    now
-) {
-    const dateParts =
-        getAccountDateParts(
-            date
-        );
-
-    const nowParts =
-        getAccountDateParts(
-            now
-        );
-
-    const y =
-        dateParts.year;
-
-    if (y === 8888) {
-        return '暂无剧集';
-    }
-
-    if (y === 9999) {
-        return '已看完';
-    }
-
-    const cutoff =
-        new Date(
-            now.getTime() -
-            aggregateDays *
-            24 *
-            60 *
-            60 *
-            1000
-        );
-
-    if (
-        y === 1000 ||
-        date < cutoff
-    ) {
-        return (
-            AGGREGATE_LABELS[
-            aggregateDays
-            ] ||
-            '一个月前'
-        );
-    }
-
-    const m =
-        String(
-            dateParts.month + 1
-        ).padStart(
-            2,
-            '0'
-        );
-
-    const d =
-        String(
-            dateParts.day
-        ).padStart(
-            2,
-            '0'
-        );
-
-    const day =
-        dateParts.weekday;
-
-    const base =
-        y +
-        '-' +
-        m +
-        '-' +
-        d +
-        ' 周' +
-        weekdayNames[
-        day
+        const mappings = [
+            [/Hawaii/i,'Pacific/Honolulu'],[/Alaska/i,'America/Anchorage'],[/Pacific Time\s*\(US\s*&\s*Canada\)/i,'America/Los_Angeles'],
+            [/Arizona/i,'America/Phoenix'],[/Mountain Time\s*\(US\s*&\s*Canada\)/i,'America/Denver'],[/Central Time\s*\(US\s*&\s*Canada\)/i,'America/Chicago'],
+            [/Eastern Time\s*\(US\s*&\s*Canada\)/i,'America/New_York'],[/Atlantic Time\s*\(Canada\)/i,'America/Halifax'],[/Newfoundland/i,'America/St_Johns'],
+            [/London|Edinburgh|Dublin|Lisbon|Western Europe Time/i,'Europe/London'],[/Brussels|Copenhagen|Madrid|Paris/i,'Europe/Paris'],
+            [/Amsterdam|Berlin|Bern|Rome|Stockholm|Vienna/i,'Europe/Berlin'],[/Athens|Bucharest|Helsinki|Kyiv|Riga|Sofia|Tallinn|Vilnius/i,'Europe/Helsinki'],
+            [/Adelaide/i,'Australia/Adelaide'],[/Canberra|Melbourne|Sydney/i,'Australia/Sydney'],[/Hobart/i,'Australia/Hobart'],[/Auckland|Wellington/i,'Pacific/Auckland']
         ];
-
-    const todayKey =
-        Date.UTC(
-            nowParts.year,
-            nowParts.month,
-            nowParts.day
-        );
-
-    const targetKey =
-        Date.UTC(
-            dateParts.year,
-            dateParts.month,
-            dateParts.day
-        );
-
-    const diffDays =
-        Math.round(
-            (
-                targetKey -
-                todayKey
-            ) /
-            (
-                1000 *
-                60 *
-                60 *
-                24
-            )
-        );
-
-    if (
-        diffDays === 0
-    ) {
-        return (
-            base +
-            '「今天」'
-        );
+        return mappings.find(([pattern,zone]) => pattern.test(option.textContent || '') && validZone(zone))?.[1] || null;
     }
 
-    if (
-        diffDays === 1
-    ) {
-        return (
-            base +
-            '「明天」'
-        );
+    async function initTimezone() {
+        if (timezoneStarted) return;
+        timezoneStarted = true;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 4000);
+        try {
+            const response = await fetch('/settings', {method:'GET',credentials:'same-origin',cache:'no-store',redirect:'error',signal:controller.signal});
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+            const select = Array.from(doc.querySelectorAll('select')).find(s => Array.from(s.options).some(o => /\(\s*GMT(?:\s*[+-]\s*\d{1,2}(?::\d{2})?)?\s*\)/i.test(o.textContent || '')));
+            const option = select?.querySelector('option[selected]') || select?.selectedOptions[0];
+            if (!option) throw new Error('Timezone select not found');
+            const label = option.textContent || '';
+            const match = label.match(/GMT\s*([+-])\s*(\d{1,2})(?::(\d{2}))?/i);
+            const offset = match ? (match[1] === '-' ? -1 : 1) * (+match[2] * 60 + +(match[3] || 0)) : /\(\s*GMT\s*\)/i.test(label) ? 0 : null;
+            const zone = zoneFromOption(option);
+            if (!zone && offset === null) throw new Error('Unrecognized timezone');
+            timeZone = zone;
+            if (offset !== null) fixedOffset = offset;
+            dateCache.clear();
+            debug('账号时区', timeZone || fixedOffset);
+        } catch (e) {
+            debug('账号时区无法读取，使用浏览器时区', e.name);
+        } finally {
+            clearTimeout(timer);
+            timezoneReady = true;
+            scheduleLayout();
+        }
     }
 
-    if (
-        diffDays === -1
-    ) {
-        return (
-            base +
-            ''
-        );
+    function dateParts(date, zone = timeZone) {
+        if (!zone) {
+            const shifted = new Date(date.getTime() + fixedOffset * 60000);
+            return {year:shifted.getUTCFullYear(), month:shifted.getUTCMonth(), day:shifted.getUTCDate(), hour:shifted.getUTCHours(), minute:shifted.getUTCMinutes(), second:shifted.getUTCSeconds(), weekday:shifted.getUTCDay()};
+        }
+        if (!formatterCache.has(zone)) formatterCache.set(zone, new Intl.DateTimeFormat('en-CA', {timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}));
+        const p = {};
+        for (const part of formatterCache.get(zone).formatToParts(date)) if (part.type !== 'literal') p[part.type] = Number(part.value);
+        p.month--;
+        p.weekday = new Date(Date.UTC(p.year,p.month,p.day)).getUTCDay();
+        return p;
     }
 
-    if (
-        diffDays === 2
-    ) {
-        return (
-            base +
-            '「后天」'
-        );
+    function offsetAt(date) {
+        const p = dateParts(date);
+        return Math.round((Date.UTC(p.year,p.month,p.day,p.hour,p.minute,p.second) - date.getTime()) / 60000);
     }
 
-    return base;
-}
+    function wallDate(year,month,day,hour=0,minute=0,second=0) {
+        const wall = Date.UTC(year,month,day,hour,minute,second);
+        if (!timeZone) return new Date(wall - fixedOffset * 60000);
+        let result = new Date(wall), offset = offsetAt(result);
+        for (let i=0;i<3;i++) {
+            result = new Date(wall - offset * 60000);
+            const next = offsetAt(result);
+            if (next === offset) break;
+            offset = next;
+        }
+        return result;
+    }
 
-function createPlaceholder(
-    panelClass
-) {
-    const div =
-        document.createElement(
-            'div'
-        );
+    function parseDate(text) {
+        text = text.trim();
+        if (dateCache.has(text)) return dateCache.get(text);
+        const m = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+        const date = m ? wallDate(+m[1],+m[2]-1,+m[3],+(m[4]||0),+(m[5]||0),+(m[6]||0)) : new Date(text);
+        if (dateCache.size >= 1024) dateCache.clear();
+        dateCache.set(text,date);
+        return date;
+    }
 
-    div.className =
-        panelClass +
-        ' placeholder';
+    function dayStart(now, delta=0) {
+        const p = dateParts(now);
+        return wallDate(p.year,p.month,p.day+delta);
+    }
 
-    div.style.visibility =
-        'hidden';
+    function getEpisodeDate(ep) {
+        const rel = ep.getAttribute('rel');
+        if (!rel) return null;
+        let wrapper;
+        try { wrapper = document.querySelector(rel); } catch (_) { return null; }
+        const tip = wrapper?.querySelector('span.tip');
+        if (!tip) return null;
+        const text = Array.from(tip.childNodes).filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.textContent).find(t => t.includes('首播'));
+        if (!text) return null;
+        const date = parseDate(text.replace('首播:', '').replace('首播：','').trim());
+        return Number.isFinite(date.getTime()) ? date : null;
+    }
 
-    div.style.pointerEvents =
-        'none';
+    function orderOf(node) {
+        if (!stableOrder.has(node)) stableOrder.set(node,nextOrder++);
+        return stableOrder.get(node);
+    }
 
-    return div;
-}
+    function collectDates(panels) {
+        const byId = new Map(), byPanel = new Map();
+        watchedTips = new Set();
+        for (const panel of panels) {
+            const id = panel.querySelector('.header .headerInner h3 a')?.dataset.subjectId;
+            const eps = panel.querySelectorAll('.prg_list .load-epinfo');
+            let target = null, date;
+            for (const ep of eps) {
+                const rel = ep.getAttribute('rel');
+                if (rel?.startsWith('#')) watchedTips.add(rel.slice(1));
+                if (ep.matches('.epBtnToday,.epBtnAir,.epBtnQueue')) { target = ep; break; }
+                if (!target && ep.classList.contains('epBtnNA')) target = ep;
+            }
+            if (!eps.length) date = parseDate('8888-01-01');
+            else if (target) date = getEpisodeDate(target) || parseDate('1000-01-01');
+            else date = parseDate('9999-01-01');
+            if (id) byId.set(id,date);
+            byPanel.set(panel,date);
+            orderOf(panel);
+        }
+        return {byId,byPanel};
+    }
 
-function isNavFixed() {
-    return (
-        $.cookie(
-            'chii_nav_mode'
-        ) ===
-        'fixed'
-    );
-}
+    function groupLabel(date, now, nowParts) {
+        const p = dateParts(date);
+        if (p.year === 8888) return '暂无剧集';
+        if (p.year === 9999) return '已看完';
+        if (p.year === 1000 || date.getTime() < now.getTime() - Number(config.aggregateDays)*DAY) return aggregateLabels[config.aggregateDays];
+        const base = `${p.year}-${String(p.month+1).padStart(2,'0')}-${String(p.day).padStart(2,'0')} 周${weekdays[p.weekday]}`;
+        const delta = Math.round((Date.UTC(p.year,p.month,p.day)-Date.UTC(nowParts.year,nowParts.month,nowParts.day))/DAY);
+        return base + ({0:'「今天」',1:'「明天」',2:'「后天」'}[delta] || '');
+    }
 
-function getNavHeight() {
-    const header =
-        document.getElementById(
-            'headerNeue2'
-        );
-
-    return header
-        ? header
-            .getBoundingClientRect()
-            .height
-        : 0;
-}
-
-let cachedPanelCount = 0;
-let cachedPanelSortDates =
-    new Map();
-let cachedPanelDateObj =
-    new Map();
-
-function computeSortDates(
-    panels
-) {
-    if (
-        panels.length ===
-        cachedPanelCount
-    ) {
-        return {
-            panelSortDates:
-                cachedPanelSortDates,
-            panelDateObj:
-                cachedPanelDateObj
+    function markerPool(box) {
+        const nodes = Array.from(box.children).filter(n => n.matches(markerSelector));
+        let index=0;
+        return function marker(kind, panelClass, label='', groupIndex=0, single=false) {
+            const node = nodes[index++] || document.createElement('div');
+            if (node.dataset.bgmDateSortMarker !== kind) node.dataset.bgmDateSortMarker = kind;
+            const cls = kind === 'title' ? (single ? 'sortGroupTitle' : `${panelClass} sortGroupTitle`) : `${panelClass} placeholder`;
+            if (node.className !== cls) node.className = cls;
+            if (node.textContent !== label) node.textContent = label;
+            if (kind === 'title') {
+                if (node.dataset.groupIndex !== String(groupIndex)) node.dataset.groupIndex = groupIndex;
+            } else if ('groupIndex' in node.dataset) delete node.dataset.groupIndex;
+            const style = kind === 'title' ? (single ? 'width:100%;' : '') + titleStyle : 'visibility:hidden;pointer-events:none;';
+            if (node.dataset.bgmDateSortStyle !== style) {
+                node.style.cssText = style;
+                node.dataset.bgmDateSortStyle = style;
+            }
+            return node;
         };
     }
 
-    const panelSortDates =
-        new Map();
-
-    const panelDateObj =
-        new Map();
-
-    Array.from(
-        panels
-    ).forEach(
-        panel => {
-            const idLink =
-                panel.querySelector(
-                    '.header .headerInner h3 a'
-                );
-
-            const subjectId =
-                idLink
-                    ? idLink.dataset
-                        .subjectId
-                    : null;
-
-            const eps =
-                panel.querySelectorAll(
-                    '.prg_list .load-epinfo'
-                );
-
-            let sortDate;
-
-            if (
-                eps.length === 0
-            ) {
-                sortDate =
-                    parseDateInAccountTimezone(
-                        '8888-01-01'
-                    );
-            } else {
-                let targetEp =
-                    null;
-
-                for (
-                    const ep
-                    of eps
-                ) {
-                    if (
-                        ep.classList.contains(
-                            'epBtnToday'
-                        ) ||
-                        ep.classList.contains(
-                            'epBtnAir'
-                        ) ||
-                        ep.classList.contains(
-                            'epBtnQueue'
-                        )
-                    ) {
-                        targetEp =
-                            ep;
-
-                        break;
-                    }
-
-                    if (
-                        !targetEp &&
-                        ep.classList.contains(
-                            'epBtnNA'
-                        )
-                    ) {
-                        targetEp =
-                            ep;
-                    }
-                }
-
-                if (targetEp) {
-                    const rel =
-                        targetEp
-                            .getAttribute(
-                                'rel'
-                            );
-
-                    try {
-                        sortDate =
-                            getDateFromRel(
-                                rel
-                            );
-                    } catch (e) {
-                        sortDate =
-                            parseDateInAccountTimezone(
-                                '1000-01-01'
-                            );
-                    }
-                } else {
-                    sortDate =
-                        parseDateInAccountTimezone(
-                            '9999-01-01'
-                        );
-                }
-            }
-
-            if (subjectId) {
-                panelSortDates.set(
-                    subjectId,
-                    sortDate
-                );
-            }
-
-            panelDateObj.set(
-                panel,
-                sortDate
-            );
+    function applyOrder(box, desired, managed) {
+        const wanted = new Set(desired);
+        for (const node of Array.from(box.children)) if (managed(node) && !wanted.has(node) && node.matches(markerSelector)) node.remove();
+        let cursor = box.firstElementChild;
+        for (const node of desired) {
+            while (cursor && !managed(cursor)) cursor = cursor.nextElementSibling;
+            if (cursor === node) cursor = cursor.nextElementSibling;
+            else box.insertBefore(node,cursor);
         }
-    );
-
-    cachedPanelCount =
-        panels.length;
-
-    cachedPanelSortDates =
-        panelSortDates;
-
-    cachedPanelDateObj =
-        panelDateObj;
-
-    return {
-        panelSortDates,
-        panelDateObj
-    };
-}
-
-function doLayout() {
-    const infobox =
-        document.querySelector(
-            '#cloumnSubjectInfo > .infoWrapper_tv'
-        );
-
-    if (!infobox) {
-        return;
     }
 
-    const panels =
-        infobox.querySelectorAll(
-            '[id^=subjectPanel_]'
-        );
-
-    const listbox =
-        document.querySelector(
-            '#listWrapper ul#prgSubjectList'
-        );
-
-    const listItems =
-        listbox
-            ? listbox.querySelectorAll(
-                '#prgSubjectList > li'
-            )
-            : [];
-
-    const prgManagerMain =
-        document.querySelector(
-            '#prgManagerMain'
-        );
-
-    const isListView =
-        prgManagerMain &&
-        !prgManagerMain
-            .classList
-            .contains(
-                'tinyModeWrapper'
-            );
-
-    if (
-        panels.length === 0 &&
-        listItems.length === 0
-    ) {
-        return;
-    }
-
-    const now =
-        new Date();
-
-    const {
-        panelSortDates,
-        panelDateObj
-    } =
-        computeSortDates(
-            panels
-        );
-
-    if (isListView) {
-        infobox
-            .querySelectorAll(
-                '.sortGroupTitle, .placeholder'
-            )
-            .forEach(
-                el =>
-                    el.remove()
-            );
-    } else {
-        if (
-            panels.length === 0
-        ) {
-            return;
-        }
-
-        const panelClass =
-            panels[0].className;
-
-        const isSingleColumn =
-            window.innerWidth <=
-            640;
-
-        const sortedPanels =
-            Array.from(
-                panels
-            ).sort(
-                (a, b) =>
-                    panelDateObj.get(
-                        a
-                    ) -
-                    panelDateObj.get(
-                        b
-                    )
-            );
-
-        if (groupEnabled) {
-            const ascGroups = [];
-
-            let currentLabel =
-                null;
-
-            let currentGroup =
-                null;
-
-            sortedPanels.forEach(
-                panel => {
-                    const label =
-                        formatGroupLabel(
-                            panelDateObj.get(
-                                panel
-                            ),
-                            now
-                        );
-
-                    if (
-                        label !==
-                        currentLabel
-                    ) {
-                        currentLabel =
-                            label;
-
-                        currentGroup = {
-                            label,
-                            panels: [],
-                            date:
-                                panelDateObj.get(
-                                    panel
-                                )
-                        };
-
-                        ascGroups.push(
-                            currentGroup
-                        );
-                    }
-
-                    currentGroup
-                        .panels
-                        .push(
-                            panel
-                        );
-                }
-            );
-
-            const displayGroups =
-                sortOrder === 'asc'
-                    ? ascGroups.map(
-                        g => ({
-                            ...g,
-                            panels:
-                                [
-                                    ...g.panels
-                                ]
-                        })
-                    )
-                    : ascGroups
-                        .slice()
-                        .reverse()
-                        .map(
-                            g => ({
-                                ...g,
-                                panels:
-                                    g.panels
-                                        .slice()
-                                        .reverse()
-                            })
-                        );
-
-            const fragment =
-                document
-                    .createDocumentFragment();
-
-            displayGroups.forEach(
-                (
-                    group,
-                    index
-                ) => {
-                    if (
-                        isSingleColumn
-                    ) {
-                        const titleDiv =
-                            document.createElement(
-                                'div'
-                            );
-
-                        titleDiv.className =
-                            'sortGroupTitle';
-
-                        titleDiv.textContent =
-                            group.label;
-
-                        titleDiv.dataset
-                            .groupIndex =
-                            index;
-
-                        titleDiv.style
-                            .cssText =
-                            'width:100%;' +
-                            TITLE_STYLE;
-
-                        fragment.appendChild(
-                            titleDiv
-                        );
-
-                        group.panels
-                            .forEach(
-                                p =>
-                                    fragment.appendChild(
-                                        p
-                                    )
-                            );
-                    } else {
-                        const titleDiv =
-                            document.createElement(
-                                'div'
-                            );
-
-                        titleDiv.className =
-                            panelClass +
-                            ' sortGroupTitle';
-
-                        titleDiv.textContent =
-                            group.label;
-
-                        titleDiv.dataset
-                            .groupIndex =
-                            index;
-
-                        titleDiv.style
-                            .cssText =
-                            TITLE_STYLE;
-
-                        fragment.appendChild(
-                            titleDiv
-                        );
-
-                        fragment.appendChild(
-                            createPlaceholder(
-                                panelClass
-                            )
-                        );
-
-                        group.panels
-                            .forEach(
-                                p =>
-                                    fragment.appendChild(
-                                        p
-                                    )
-                            );
-
-                        if (
-                            group.panels
-                                .length %
-                            2 ===
-                            1
-                        ) {
-                            fragment.appendChild(
-                                createPlaceholder(
-                                    panelClass
-                                )
-                            );
-                        }
-                    }
-                }
-            );
-
-            infobox.innerHTML =
-                '';
-
-            infobox.appendChild(
-                fragment
-            );
-
-            if (
-                !hasScrolled &&
-                scrollTarget !==
-                'off'
-            ) {
-                hasScrolled =
-                    true;
-
-                const today =
-                    getAccountStartOfDay(
-                        now
-                    );
-
-                let origTargetIndex =
-                    -1;
-
-                const isTop =
-                    scrollTarget
-                        .startsWith(
-                            'top'
-                        );
-
-                if (
-                    scrollTarget ===
-                    'afterThreeMonths'
-                ) {
-                    const aggLabel =
-                        AGGREGATE_LABELS[
-                        aggregateDays
-                        ] ||
-                        '一个月前';
-
-                    const aggIdx =
-                        ascGroups
-                            .findIndex(
-                                g =>
-                                    g.label ===
-                                    aggLabel
-                            );
-
-                    if (
-                        aggIdx >= 0 &&
-                        aggIdx + 1 <
-                        ascGroups.length
-                    ) {
-                        origTargetIndex =
-                            aggIdx + 1;
-                    } else {
-                        return;
-                    }
-                } else {
-                    const baseTarget =
-                        isTop
-                            ? scrollTarget
-                                .replace(
-                                    'top',
-                                    ''
-                                )
-                                .toLowerCase()
-                            : scrollTarget
-                                .toLowerCase();
-
-                    let thresholdDate =
-                        today;
-
-                    if (
-                        baseTarget ===
-                        'tomorrow'
-                    ) {
-                        thresholdDate =
-                            getAccountStartOfDay(
-                                now,
-                                1
-                            );
-                    } else if (
-                        baseTarget ===
-                        'yesterday'
-                    ) {
-                        thresholdDate =
-                            getAccountStartOfDay(
-                                now,
-                                -1
-                            );
-                    } else if (
-                        baseTarget ===
-                        'dayaftertomorrow'
-                    ) {
-                        thresholdDate =
-                            getAccountStartOfDay(
-                                now,
-                                2
-                            );
-                    }
-
-                    for (
-                        let i = 0;
-                        i <
-                        ascGroups.length;
-                        i++
-                    ) {
-                        const gDate =
-                            ascGroups[
-                                i
-                            ].date;
-
-                        if (
-                            gDate &&
-                            getAccountDateParts(
-                                gDate
-                            ).year <
-                            8888 &&
-                            gDate >=
-                            thresholdDate
-                        ) {
-                            origTargetIndex =
-                                i;
-
-                            break;
-                        }
-                    }
-                }
-
-                let displayIndex;
-
-                if (
-                    origTargetIndex >=
-                    0
-                ) {
-                    displayIndex =
-                        sortOrder ===
-                            'asc'
-                            ? origTargetIndex
-                            : ascGroups.length -
-                            1 -
-                            origTargetIndex;
-                } else {
-                    displayIndex =
-                        displayGroups.length -
-                        1;
-                }
-
-                let el;
-
-                if (
-                    displayIndex >= 0 &&
-                    displayIndex <
-                    displayGroups.length
-                ) {
-                    el =
-                        infobox.querySelector(
-                            `.sortGroupTitle[data-group-index="${displayIndex}"]`
-                        );
-                } else {
-                    el =
-                        infobox.lastElementChild;
-                }
-
-                if (el) {
-                    const rect =
-                        el.getBoundingClientRect();
-
-                    const scrollTop =
-                        window.pageYOffset ||
-                        document
-                            .documentElement
-                            .scrollTop;
-
-                    const margin =
-                        10;
-
-                    const navHeight =
-                        isNavFixed()
-                            ? getNavHeight()
-                            : 0;
-
-                    let targetY;
-
-                    if (
-                        isTop ||
-                        scrollTarget ===
-                        'afterThreeMonths'
-                    ) {
-                        targetY =
-                            scrollTop +
-                            rect.top -
-                            margin -
-                            navHeight;
-                    } else {
-                        targetY =
-                            scrollTop +
-                            rect.bottom -
-                            window.innerHeight +
-                            margin;
-                    }
-
-                    window.scrollTo({
-                        top: targetY,
-                        behavior:
-                            'instant'
-                    });
-                }
-            }
+    function autoScroll(box, asc, display, now) {
+        if (hasScrolled || !timezoneReady || config.scrollTarget === 'off') return;
+        const target = config.scrollTarget;
+        const top = target.startsWith('top');
+        let index = -1;
+        if (target === 'afterThreeMonths') {
+            const i = asc.findIndex(g => g.label === aggregateLabels[config.aggregateDays]);
+            if (i < 0 || i+1 >= asc.length) return;
+            index=i+1;
         } else {
-            const finalPanels =
-                sortOrder ===
-                    'desc'
-                    ? Array.from(
-                        sortedPanels
-                    ).reverse()
-                    : sortedPanels;
-
-            const fragment =
-                document
-                    .createDocumentFragment();
-
-            finalPanels.forEach(
-                p =>
-                    fragment.appendChild(
-                        p
-                    )
-            );
-
-            infobox.innerHTML =
-                '';
-
-            infobox.appendChild(
-                fragment
-            );
+            const key = (top ? target.slice(3) : target).toLowerCase();
+            const threshold = dayStart(now,({tomorrow:1,yesterday:-1,dayaftertomorrow:2})[key] || 0);
+            index=asc.findIndex(g => dateParts(g.date).year < 8888 && g.date >= threshold);
         }
+        const displayIndex = index < 0 ? display.length-1 : config.sortOrder === 'asc' ? index : asc.length-1-index;
+        const el = box.querySelector(`${markerSelector}[data-group-index="${displayIndex}"]`);
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        const nav = readCookie('chii_nav_mode') === 'fixed' ? document.getElementById('headerNeue2')?.getBoundingClientRect().height || 0 : 0;
+        const y = window.scrollY + ((top || target === 'afterThreeMonths') ? rect.top-10-nav : rect.bottom-window.innerHeight+10);
+        window.scrollTo({top:y,behavior:'instant'});
+        hasScrolled=true;
+    }
 
-        let panelCounter =
-            0;
-
-        infobox
-            .querySelectorAll(
-                '[id^=subjectPanel_]:not(.placeholder)'
-            )
-            .forEach(
-                child => {
-                    child.classList
-                        .remove(
-                            'odd',
-                            'even'
-                        );
-
-                    child.classList
-                        .add(
-                            panelCounter %
-                                2 ===
-                                0
-                                ? 'odd'
-                                : 'even'
-                        );
-
-                    panelCounter++;
+    const media = window.matchMedia('(max-width: 640px)');
+    function doLayout() {
+        const box = document.querySelector(boxSelector);
+        const manager = document.querySelector('#prgManagerMain');
+        if (!box) return;
+        const panels = Array.from(box.querySelectorAll(panelSelector));
+        const list = document.querySelector('#listWrapper ul#prgSubjectList');
+        const items = list ? Array.from(list.children).filter(n => n.matches('li')) : [];
+        if (!panels.length && !items.length) return;
+        if (!timezoneStarted) initTimezone();
+        const {byId,byPanel} = collectDates(panels);
+        const now = new Date(), nowParts = dateParts(now);
+        const listMode = manager && !manager.classList.contains('tinyModeWrapper');
+        const managed = n => n.matches(panelSelector) || n.matches(markerSelector);
+        const ascSort = (a,b) => byPanel.get(a)-byPanel.get(b) || orderOf(a)-orderOf(b);
+        if (listMode) {
+            for (const n of box.querySelectorAll(markerSelector)) n.remove();
+        } else if (panels.length) {
+            const sorted = panels.slice().sort(ascSort);
+            const desc = config.sortOrder === 'desc';
+            let desired = [];
+            if (config.dateGroupEnabled === 'on') {
+                const groups = [];
+                for (const panel of sorted) {
+                    const date = byPanel.get(panel), label = groupLabel(date,now,nowParts);
+                    if (groups.at(-1)?.label !== label) groups.push({label,date,panels:[]});
+                    groups.at(-1).panels.push(panel);
                 }
-            );
-    }
-
-    if (
-        listSortEnabled &&
-        listbox &&
-        listItems.length >
-        0
-    ) {
-        const items =
-            Array.from(
-                listItems
-            );
-
-        items.forEach(
-            li => {
-                const idLink =
-                    li.querySelector(
-                        '.title.textTip'
-                    );
-
-                const id =
-                    idLink
-                        ? idLink.dataset
-                            .subjectId
-                        : null;
-
-                li._sortDate =
-                    id &&
-                        panelSortDates
-                            .has(id)
-                        ? panelSortDates
-                            .get(id)
-                        : parseDateInAccountTimezone(
-                            '9999-01-01'
-                        );
+                const display = desc ? groups.slice().reverse().map(g => ({...g,panels:g.panels.slice().reverse()})) : groups;
+                const marker = markerPool(box), single = media.matches;
+                const panelClass = panels[0].className;
+                display.forEach((g,i) => {
+                    desired.push(marker('title',panelClass,g.label,i,single));
+                    if (!single) desired.push(marker('placeholder',panelClass));
+                    desired.push(...g.panels);
+                    if (!single && g.panels.length%2) desired.push(marker('placeholder',panelClass));
+                });
+                applyOrder(box,desired,managed);
+                autoScroll(box,groups,display,now);
+            } else {
+                desired = desc ? sorted.reverse() : sorted;
+                applyOrder(box,desired,managed);
             }
-        );
-
-        items.sort(
-            (a, b) =>
-                a._sortDate -
-                b._sortDate
-        );
-
-        if (
-            sortOrder ===
-            'desc'
-        ) {
-            items.reverse();
+            Array.from(box.querySelectorAll(panelSelector)).forEach((panel,i) => {
+                const odd = i%2===0;
+                panel.classList.toggle('odd',odd);
+                panel.classList.toggle('even',!odd);
+            });
         }
-
-        items.forEach(
-            li =>
-                listbox
-                    .appendChild(
-                        li
-                    )
-        );
-
-        items.forEach(
-            li =>
-                delete li
-                    ._sortDate
-        );
+        if (config.listSortEnabled === 'on' && list && items.length && panels.length) {
+            const missing = parseDate('9999-01-01');
+            const dates = new Map(items.map(li => [li,byId.get(li.querySelector('.title.textTip')?.dataset.subjectId) || missing]));
+            items.forEach(orderOf);
+            const direction = config.sortOrder === 'desc' ? -1 : 1;
+            items.sort((a,b) => direction*(dates.get(a)-dates.get(b) || orderOf(a)-orderOf(b)));
+            applyOrder(list,items,n => n.matches('li'));
+        }
+        debug('布局完成',panels.length,items.length);
     }
-}
 
-function initConfig() {
-    const tryAdd =
-        () => {
-            if (
-                typeof chiiLib !==
-                'undefined' &&
-                chiiLib.ukagaka &&
-                chiiLib.ukagaka
-                    .addPanelTab
-            ) {
-                chiiLib.ukagaka
-                    .addPanelTab({
-                        tab:
-                            'date_sort_group',
-                        label:
-                            '日期排序分组',
-                        type:
-                            'options',
+    function tipRelated(node) {
+        const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+        if (!el) return false;
+        for (let p=el;p && p!==document.body;p=p.parentElement) if (p.id && watchedTips.has(p.id)) return true;
+        return false;
+    }
 
-                        config: [
-                            {
-                                title:
-                                    '启用日期分组',
-                                name:
-                                    'dateGroupEnabled',
-                                type:
-                                    'radio',
-                                defaultValue:
-                                    'on',
+    function relevantNode(node) {
+        if (node.nodeType !== Node.ELEMENT_NODE) return false;
+        if (node.matches(`${scope},${panelSelector},.load-epinfo, #prgSubjectList`) || node.querySelector(`${scope},${panelSelector},.load-epinfo, #prgSubjectList`)) return true;
+        if (tipRelated(node)) return true;
+        if (watchedTips.size) for (const child of node.querySelectorAll('[id]')) if (watchedTips.has(child.id)) return true;
+        return false;
+    }
 
-                                getCurrentValue:
-                                    function () {
-                                        return (
-                                            $.cookie(
-                                                'date_group_enabled'
-                                            ) ||
-                                            'on'
-                                        );
-                                    },
-
-                                onChange:
-                                    function (
-                                        value
-                                    ) {
-                                        $.cookie(
-                                            'date_group_enabled',
-                                            value,
-                                            {
-                                                expires:
-                                                    365,
-                                                path:
-                                                    '/'
-                                            }
-                                        );
-
-                                        groupEnabled =
-                                            value ===
-                                            'on';
-
-                                        doLayout();
-                                    },
-
-                                options: [
-                                    {
-                                        value:
-                                            'on',
-                                        label:
-                                            '开启'
-                                    },
-                                    {
-                                        value:
-                                            'off',
-                                        label:
-                                            '关闭'
-                                    }
-                                ]
-                            },
-
-                            {
-                                title:
-                                    '启用列表模式排序',
-                                name:
-                                    'listSortEnabled',
-                                type:
-                                    'radio',
-                                defaultValue:
-                                    'on',
-
-                                getCurrentValue:
-                                    function () {
-                                        return (
-                                            $.cookie(
-                                                'list_sort_enabled'
-                                            ) ||
-                                            'on'
-                                        );
-                                    },
-
-                                onChange:
-                                    function (
-                                        value
-                                    ) {
-                                        $.cookie(
-                                            'list_sort_enabled',
-                                            value,
-                                            {
-                                                expires:
-                                                    365,
-                                                path:
-                                                    '/'
-                                            }
-                                        );
-
-                                        listSortEnabled =
-                                            value ===
-                                            'on';
-
-                                        doLayout();
-                                    },
-
-                                options: [
-                                    {
-                                        value:
-                                            'on',
-                                        label:
-                                            '开启'
-                                    },
-                                    {
-                                        value:
-                                            'off',
-                                        label:
-                                            '关闭'
-                                    }
-                                ]
-                            },
-
-                            {
-                                title:
-                                    '排序方向',
-                                name:
-                                    'sortOrder',
-                                type:
-                                    'radio',
-                                defaultValue:
-                                    'asc',
-
-                                getCurrentValue:
-                                    function () {
-                                        return (
-                                            $.cookie(
-                                                'sort_order'
-                                            ) ||
-                                            'asc'
-                                        );
-                                    },
-
-                                onChange:
-                                    function (
-                                        value
-                                    ) {
-                                        $.cookie(
-                                            'sort_order',
-                                            value,
-                                            {
-                                                expires:
-                                                    365,
-                                                path:
-                                                    '/'
-                                            }
-                                        );
-
-                                        sortOrder =
-                                            value;
-
-                                        doLayout();
-                                    },
-
-                                options: [
-                                    {
-                                        value:
-                                            'asc',
-                                        label:
-                                            '日期升序'
-                                    },
-                                    {
-                                        value:
-                                            'desc',
-                                        label:
-                                            '日期降序'
-                                    }
-                                ]
-                            },
-
-                            {
-                                title:
-                                    '日期聚合（早于…）',
-                                name:
-                                    'aggregateDays',
-                                type:
-                                    'radio',
-                                defaultValue:
-                                    '30',
-
-                                getCurrentValue:
-                                    function () {
-                                        return (
-                                            $.cookie(
-                                                'aggregate_days'
-                                            ) ||
-                                            '30'
-                                        );
-                                    },
-
-                                onChange:
-                                    function (
-                                        value
-                                    ) {
-                                        $.cookie(
-                                            'aggregate_days',
-                                            value,
-                                            {
-                                                expires:
-                                                    365,
-                                                path:
-                                                    '/'
-                                            }
-                                        );
-
-                                        aggregateDays =
-                                            parseInt(
-                                                value,
-                                                10
-                                            );
-
-                                        doLayout();
-                                    },
-
-                                options: [
-                                    {
-                                        value:
-                                            '1',
-                                        label:
-                                            '一天前'
-                                    },
-                                    {
-                                        value:
-                                            '2',
-                                        label:
-                                            '两天前'
-                                    },
-                                    {
-                                        value:
-                                            '3',
-                                        label:
-                                            '三天前'
-                                    },
-                                    {
-                                        value:
-                                            '4',
-                                        label:
-                                            '四天前'
-                                    },
-                                    {
-                                        value:
-                                            '5',
-                                        label:
-                                            '五天前'
-                                    },
-                                    {
-                                        value:
-                                            '6',
-                                        label:
-                                            '六天前'
-                                    },
-                                    {
-                                        value:
-                                            '7',
-                                        label:
-                                            '一周前'
-                                    },
-                                    {
-                                        value:
-                                            '14',
-                                        label:
-                                            '两周前'
-                                    },
-                                    {
-                                        value:
-                                            '21',
-                                        label:
-                                            '三周前'
-                                    },
-                                    {
-                                        value:
-                                            '30',
-                                        label:
-                                            '一个月前'
-                                    },
-                                    {
-                                        value:
-                                            '60',
-                                        label:
-                                            '两个月前'
-                                    },
-                                    {
-                                        value:
-                                            '90',
-                                        label:
-                                            '三个月前'
-                                    }
-                                ]
-                            },
-
-                            {
-                                title:
-                                    '自动定位到日期',
-                                name:
-                                    'scrollTarget',
-                                type:
-                                    'radio',
-                                defaultValue:
-                                    'off',
-
-                                getCurrentValue:
-                                    function () {
-                                        return (
-                                            $.cookie(
-                                                'scroll_target'
-                                            ) ||
-                                            'off'
-                                        );
-                                    },
-
-                                onChange:
-                                    function (
-                                        value
-                                    ) {
-                                        $.cookie(
-                                            'scroll_target',
-                                            value,
-                                            {
-                                                expires:
-                                                    365,
-                                                path:
-                                                    '/'
-                                            }
-                                        );
-
-                                        scrollTarget =
-                                            value;
-
-                                        doLayout();
-                                    },
-
-                                options: [
-                                    {
-                                        value:
-                                            'off',
-                                        label:
-                                            '关闭'
-                                    },
-                                    {
-                                        value:
-                                            'today',
-                                        label:
-                                            '置底今天'
-                                    },
-                                    {
-                                        value:
-                                            'tomorrow',
-                                        label:
-                                            '置底明天'
-                                    },
-                                    {
-                                        value:
-                                            'dayAfterTomorrow',
-                                        label:
-                                            '置底后天'
-                                    },
-                                    {
-                                        value:
-                                            'topYesterday',
-                                        label:
-                                            '置顶昨天'
-                                    },
-                                    {
-                                        value:
-                                            'topToday',
-                                        label:
-                                            '置顶今天'
-                                    },
-                                    {
-                                        value:
-                                            'topTomorrow',
-                                        label:
-                                            '置顶明天'
-                                    },
-                                    {
-                                        value:
-                                            'topDayAfterTomorrow',
-                                        label:
-                                            '置顶后天'
-                                    },
-                                    {
-                                        value:
-                                            'afterThreeMonths',
-                                        label:
-                                            '置顶未聚合'
-                                    }
-                                ]
-                            }
-                        ]
-                    });
-
-                groupEnabled =
-                    (
-                        $.cookie(
-                            'date_group_enabled'
-                        ) ||
-                        'on'
-                    ) ===
-                    'on';
-
-                listSortEnabled =
-                    (
-                        $.cookie(
-                            'list_sort_enabled'
-                        ) ||
-                        'on'
-                    ) ===
-                    'on';
-
-                sortOrder =
-                    $.cookie(
-                        'sort_order'
-                    ) ||
-                    'asc';
-
-                aggregateDays =
-                    parseInt(
-                        $.cookie(
-                            'aggregate_days'
-                        ) ||
-                        '30',
-                        10
-                    );
-
-                scrollTarget =
-                    $.cookie(
-                        'scroll_target'
-                    ) ||
-                    'off';
-
-                return true;
+    const status = /(?:^|\s)(epBtnToday|epBtnAir|epBtnQueue|epBtnNA|epBtnWatched|epBtnDrop)(?=\s|$)/g;
+    const statusKey = text => (String(text || '').match(status) || []).map(s => s.trim()).sort().join(' ');
+    function relevantMutation(m) {
+        const el = m.target.nodeType === Node.ELEMENT_NODE ? m.target : m.target.parentElement;
+        if (!el) return false;
+        if (m.type === 'attributes') {
+            if (m.attributeName === 'class') {
+                if (el.id === 'prgManagerMain') return el.classList.contains('tinyModeWrapper') !== /(?:^|\s)tinyModeWrapper(?:\s|$)/.test(m.oldValue || '');
+                if (el.closest(scope) && (el.matches('.load-epinfo') || /(?:^|\s)load-epinfo(?:\s|$)/.test(m.oldValue || ''))) return statusKey(el.className) !== statusKey(m.oldValue) || el.matches('.load-epinfo') !== /(?:^|\s)load-epinfo(?:\s|$)/.test(m.oldValue || '');
+                return false;
             }
-
-            return false;
-        };
-
-    if (!tryAdd()) {
-        let retryCount =
-            0;
-
-        const interval =
-            setInterval(
-                () => {
-                    if (
-                        tryAdd() ||
-                        retryCount >
-                        50
-                    ) {
-                        clearInterval(
-                            interval
-                        );
-                    }
-
-                    retryCount++;
-                },
-                200
-            );
-    }
-}
-
-function observeViewMode() {
-    const target =
-        document.querySelector(
-            '#prgManagerMain'
-        );
-
-    if (!target) {
-        return;
-    }
-
-    const observer =
-        new MutationObserver(
-            () =>
-                doLayout()
-        );
-
-    observer.observe(
-        target,
-        {
-            attributes:
-                true,
-            attributeFilter: [
-                'class'
-            ]
+            return !!el.closest(scope) && (el.matches('.load-epinfo') || m.attributeName === 'data-subject-id');
         }
-    );
-}
-
-$(document).ready(
-    function () {
-        initConfig();
-
-        initAccountTimeOffset()
-            .finally(
-                () => {
-                    doLayout();
-
-                    observeViewMode();
-
-                    $(window).on(
-                        'resize',
-                        doLayout
-                    );
-                }
-            );
+        if (m.type === 'characterData') return tipRelated(el);
+        if (el.closest(scope) || tipRelated(el)) return true;
+        return [...m.addedNodes,...m.removedNodes].some(relevantNode);
     }
-);
+
+    function observe() {
+        observer.observe(document.body || document.documentElement,{subtree:true,childList:true,characterData:true,attributes:true,attributeOldValue:true,attributeFilter:['class','rel','data-subject-id']});
+    }
+
+    function scheduleLayout() {
+        if (layoutTimer !== null) return;
+        layoutTimer = setTimeout(() => {
+            layoutTimer = null;
+            observer?.disconnect();
+            try { doLayout(); }
+            catch (e) { console.warn('[日期排序分组] 布局失败',e); }
+            finally { if (observer) observe(); }
+        },80);
+    }
+
+    function start() {
+        observer = new MutationObserver(records => { if (records.some(relevantMutation)) scheduleLayout(); });
+        observe();
+        if (typeof media.addEventListener === 'function') media.addEventListener('change',scheduleLayout);
+        else media.addListener(scheduleLayout);
+        scheduleLayout();
+        registerConfig();
+    }
+
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded',start,{once:true});
+    else start();
+})();
