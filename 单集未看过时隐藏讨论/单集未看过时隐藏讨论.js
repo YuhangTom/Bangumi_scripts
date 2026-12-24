@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         单集未看过时隐藏讨论
-// @version      1.1.0
+// @version      1.1.1
 // @description  单集未看过时隐藏讨论以防剧透，可手动切换；按连续点格子进度判断。
 // @author       Konico
 // @match        https://bgm.tv/ep/*
@@ -13,7 +13,7 @@
 (function () {
     'use strict';
 
-    const epId = location.pathname.match(/^\/ep\/(\d+)(?:\/|$)/)?.[1];
+    const epId = location.pathname.match(/^\/ep\/(\d+)\/?$/)?.[1];
     if (!epId) return;
 
     const API = 'https://api.bgm.tv/v0';
@@ -104,16 +104,19 @@
         return notice;
     }
 
-    function enableToggle(notice, error = false) {
+    function enableToggle(notice, state = 'hidden') {
         let showing = false;
+        const messages = {
+            hidden: '⚠️ 该单集尚未标记为看过',
+            special: '⚠️ 该单集非正篇无法判断',
+            error: '⚠️ 暂时无法验证观看进度',
+        };
         const render = () => {
-            notice.dataset.state = showing ? 'shown' : error ? 'error' : 'hidden';
+            notice.dataset.state = showing ? 'shown' : state === 'error' ? 'error' : 'hidden';
             notice.setAttribute('aria-pressed', String(showing));
             notice.innerHTML = showing
                 ? '✅ 讨论已显示<small>（点击此处重新隐藏）</small>'
-                : error
-                    ? '⚠️ 暂时无法验证观看进度，讨论已隐藏以防剧透<small>（点击此处显示讨论，刷新页面可重试）</small>'
-                    : '📝 该单集尚未标记为看过，讨论已隐藏以防剧透<small>（点击此处显示讨论）</small>';
+                : `${messages[state]}，讨论已隐藏<small>（点击此处显示讨论）</small>`;
         };
         notice.disabled = false;
         render();
@@ -138,9 +141,9 @@
 
     async function getWatchedCount(username, subjectId, signal) {
         const data = await getJSON(`/users/${username}/collections/${subjectId}`, signal, true);
-        if (data === null) return 0;
-        const count = data.ep_status ?? 0;
-        if (typeof count !== 'number' || !Number.isFinite(count) || count < 0) {
+        if (data === null) return null;
+        const count = data.ep_status;
+        if (!Number.isInteger(count) || count < 0) {
             throw new Error('无效观看进度');
         }
         return count;
@@ -153,7 +156,7 @@
             if (document.querySelector('#dock a[href*="/login"], a[href="/login"], a[href^="/login?"], a[href="/signup"]')) {
                 setDiscussionVisibility(true);
             } else {
-                enableToggle(makeNotice(), true);
+                enableToggle(makeNotice(), 'error');
             }
             return;
         }
@@ -168,9 +171,14 @@
                 .then(value => ({ value }), error => ({ error }));
 
             const ep = await epPromise;
+            if (Number.isInteger(ep.type) && ep.type > 0) {
+                enableToggle(notice, 'special');
+                return;
+            }
             const subjectId = ep.subject_id;
             const episode = ep.ep;
-            if (!Number.isInteger(subjectId) || subjectId <= 0 || typeof episode !== 'number' || !Number.isFinite(episode)) {
+            if (ep.type !== 0 || !Number.isInteger(subjectId) || subjectId <= 0 ||
+                !Number.isInteger(episode) || episode < 1) {
                 throw new Error('无效单集信息');
             }
 
@@ -183,7 +191,9 @@
                 watched = await getWatchedCount(username, subjectId, controller.signal);
             }
             log({ episode, watched, parallel: hint === subjectId, totalMs: Math.round(performance.now() - start) });
-            if (episode <= watched) {
+            if (watched === null) {
+                enableToggle(notice, 'error');
+            } else if (episode <= watched) {
                 notice.remove();
                 setDiscussionVisibility(true);
             } else {
@@ -191,7 +201,7 @@
             }
         } catch (error) {
             console.warn('[单集未看过时隐藏讨论] 无法验证进度，保持隐藏：', error);
-            enableToggle(notice, true);
+            enableToggle(notice, 'error');
         } finally {
             clearTimeout(timer);
             controller.abort();
