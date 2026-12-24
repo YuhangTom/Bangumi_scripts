@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         现实人物收藏高亮
 // @namespace    bgm_staff
-// @version      2.0.0
+// @version      2.1.0
 // @description  在动画条目页面橙色高亮收藏Staff。进入条目页面每日自动更新，或进入收藏的人物页面点击左上角「同步收藏的现实人物」强制更新。
 // @author       Konico
 // @match        https://bgm.tv/*
@@ -12,11 +12,14 @@
 (function () {
     'use strict';
 
-    const STORAGE_KEY = 'bgm_my_staff_whitelist';
-    const TIMESTAMP_KEY = 'bgm_my_staff_timestamp';
-    const CACHE_DURATION = 24 * 60 * 60 * 1000; // 24小时
+    const isSubject = /^\/subject\/\d+(?:\/|$)/.test(location.pathname);
+    const profile = location.pathname.match(/^\/user\/([^/]+)\/mono(?:\/|$)/);
+    if (!isSubject && !profile) return;
 
-    // 样式注入
+    const CACHE_DURATION = 24 * 60 * 60 * 1000;
+    const HIGHLIGHT = 'is-my-favorite-staff';
+    const TARGETS = ':is(#infobox, .badge_actor, .crt_cast, .prsn_info, #columnInSubjectA h2.subtitle, .crew_list h6) a[href*="/person/"]:not(.avatar, .icons_cmt)';
+    const HOSTS = new Set(['bgm.tv', 'bangumi.tv', 'chii.in']);
     const CSS = `
         .is-my-favorite-staff {
             background-color: #fff7e6 !important;
@@ -26,7 +29,7 @@
             padding: 1px 4px;
             border: 1px solid #ffd591 !important;
             box-shadow: 0 1px 2px rgba(0,0,0,0.05);
-            display: inline-block !important; 
+            display: inline-block !important;
             line-height: 1.2 !important;
         }
         .is-my-favorite-staff:hover {
@@ -34,234 +37,205 @@
             color: #873800 !important;
             text-decoration: none;
         }
-        /* 按钮样式 */
         #my-staff-sync-btn {
-            margin-left: 10px; 
-            cursor: pointer; 
+            margin-left: 10px;
+            cursor: pointer;
             font-size: 12px;
             font-weight: bold;
             user-select: none;
             display: inline-block;
-            background-color: #fff7e6; 
+            background-color: #fff7e6;
             color: #d46b08;
             border: 1px solid #ffd591;
-            padding: 3px 8px; 
+            padding: 3px 8px;
             border-radius: 4px;
             box-shadow: 0 1px 2px rgba(0,0,0,0.1);
             transition: all 0.2s;
         }
-        #my-staff-sync-btn:hover { 
-            background-color: #ffe7ba; 
+        #my-staff-sync-btn:hover {
+            background-color: #ffe7ba;
             color: #873800;
             border-color: #fa8c16;
             box-shadow: 0 2px 4px rgba(0,0,0,0.15);
         }
-        #my-staff-sync-btn.loading { 
-            color: #999; 
-            border-color: #d9d9d9; 
-            background: #f5f5f5; 
-            cursor: wait; 
+        #my-staff-sync-btn.loading {
+            color: #999;
+            border-color: #d9d9d9;
+            background: #f5f5f5;
+            cursor: wait;
             box-shadow: none;
         }
     `;
-    const style = document.createElement('style');
-    style.innerHTML = CSS;
-    document.head.appendChild(style);
 
-    const formatName = name => name ? name.trim() : "";
+    function getUsername() {
+        if (window.CHOBITS_USERNAME) return String(window.CHOBITS_USERNAME);
+        const link = document.querySelector('#dock a.avatar[href*="/user/"], .idBadgerNeue a[href*="/user/"]');
+        return link?.pathname.match(/^\/user\/([^/]+)\/?$/)?.[1] || (window.CHOBITS_UID ? String(window.CHOBITS_UID) : null);
+    }
 
-    // 存储工具
-    const save = (d) => {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(d));
-        localStorage.setItem(TIMESTAMP_KEY, Date.now().toString());
-    };
+    function isPositiveInteger(value) {
+        return Number.isSafeInteger(value) && value > 0;
+    }
 
-    const load = () => {
+    function loadCache(key) {
         try {
-            return JSON.parse(localStorage.getItem(STORAGE_KEY)) || [];
-        } catch (e) {
-            return [];
+            const cache = JSON.parse(localStorage.getItem(key));
+            if (cache && isPositiveInteger(cache.updatedAt) && cache.updatedAt <= Date.now() &&
+                Array.isArray(cache.ids) && cache.ids.every(isPositiveInteger)) return cache;
+        } catch (error) {
+            console.warn('[现实人物收藏高亮] 无法读取缓存', error);
         }
-    };
+        return { ids: [], updatedAt: 0 };
+    }
 
-    // 缓存检查
-    const isCacheExpired = () => {
-        const timestamp = localStorage.getItem(TIMESTAMP_KEY);
-        if (!timestamp) return true;
-        return (Date.now() - parseInt(timestamp)) > CACHE_DURATION;
-    };
+    async function fetchPersonIds(username) {
+        const url = new URL(`https://api.bgm.tv/v0/users/${encodeURIComponent(username)}/collections/-/persons`);
+        url.searchParams.set('limit', '100');
+        const ids = new Set();
+        let total;
+        do {
+            url.searchParams.set('offset', String(ids.size));
+            const response = await fetch(url.href, { signal: AbortSignal.timeout?.(15000) });
+            if (!response.ok) throw new Error(`API 请求失败 (HTTP ${response.status})`);
 
-    // 获取当前用户名
-    const getCurrentUsername = () => {
-        if (typeof window.CHOBITS_USERNAME !== 'undefined' && window.CHOBITS_USERNAME) {
-            return window.CHOBITS_USERNAME;
-        }
-
-        return null;
-    };
-
-    // API 获取
-    async function fetchPersonCollectionsAPI(username) {
-        const allPersons = [];
-        let offset = 0;
-        const limit = 100; // 尝试请求 100 条
-
-        const apiBase = `https://api.bgm.tv/v0/users/${username}/collections/-/persons`;
-
-        while (true) {
-            const url = `${apiBase}?limit=${limit}&offset=${offset}`;
-
-            try {
-                const res = await fetch(url);
-                if (!res.ok) {
-                    console.error(`[现实人物收藏高亮] API 请求失败: ${res.status}`);
-                    break;
-                }
-
-                const data = await res.json();
-
-                if (!data.data || data.data.length === 0) break;
-
-                data.data.forEach(item => {
-                    if (item.name) {
-                        allPersons.push(formatName(item.name));
-                    }
-                });
-
-                if (data.data.length < limit) break;
-
-                offset += limit;
-
-            } catch (e) {
-                console.error('[现实人物收藏高亮] API 请求错误:', e);
-                break;
+            const page = await response.json();
+            if (!Number.isSafeInteger(page.total) || page.total < 0 || page.offset !== ids.size ||
+                !Array.isArray(page.data) || (total !== undefined && page.total !== total)) {
+                throw new Error('收藏分页数据异常');
             }
-        }
-
-        return allPersons;
+            total = page.total;
+            if ((!page.data.length && ids.size < total) || ids.size + page.data.length > total) {
+                throw new Error('收藏列表不完整');
+            }
+            for (const person of page.data) {
+                if (!isPositiveInteger(person?.id) || ids.has(person.id)) throw new Error('人物 ID 缺失或重复');
+                ids.add(person.id);
+            }
+        } while (ids.size < total);
+        return [...ids];
     }
 
-    // 自动更新 (仅在条目页)
-    async function autoUpdateCache() {
-        if (!location.pathname.match(/\/subject\/\d+/)) return;
-
-        const lastSyncStr = localStorage.getItem(TIMESTAMP_KEY);
-        const lastSync = lastSyncStr ? parseInt(lastSyncStr) : 0;
-        const now = Date.now();
-
-        if (lastSync > 0 && (now - lastSync) < CACHE_DURATION) {
-            const nextSyncTime = new Date(lastSync + CACHE_DURATION);
-            console.log(`[现实人物收藏高亮] 缓存未过期，下次更新时间: ${nextSyncTime.toLocaleString()}`);
-            runHighlight();
-            return;
-        }
-
-        if (lastSync === 0) {
-            console.log(`[现实人物收藏高亮] 暂无缓存记录，将立即更新`);
-        } else {
-            console.log(`[现实人物收藏高亮] 缓存已过期，开始更新`);
-        }
-
-        const username = getCurrentUsername();
-        if (!username) {
-            alert('[现实人物收藏高亮] 未检测到登录状态，跳过自动更新');
-            return;
-        }
-
-        console.log(`[现实人物收藏高亮] API 自动更新中 [User: ${username}]...`);
-
-        try {
-            const persons = await fetchPersonCollectionsAPI(username);
-            save(persons);
-            console.log(`[现实人物收藏高亮] 更新完成，共 ${persons.length} 人`);
-        } catch (e) {
-            console.error('[现实人物收藏高亮] 自动更新失败:', e);
-        }
-
-        runHighlight();
+    function isFresh(cache) {
+        return Date.now() - cache.updatedAt < CACHE_DURATION;
     }
 
-
-
-    // 按钮逻辑
-    function initSync() {
-
-        const username = getCurrentUsername();
-        if (!username) {
-            alert('未检测到登录状态');
-            return;
+    async function sync(username, key, force = false) {
+        async function update() {
+            if (!force) {
+                const cache = loadCache(key);
+                if (isFresh(cache)) return cache.ids;
+            }
+            const ids = await fetchPersonIds(username);
+            localStorage.setItem(key, JSON.stringify({ ids, updatedAt: Date.now() }));
+            return ids;
         }
+        return navigator.locks ? navigator.locks.request(key, update) : update();
+    }
 
-        if (!location.pathname.startsWith(`/user/${username}/mono`)) {
-            return;
-        }
+    function initSyncButton(username, key) {
+        const target = document.querySelector('#browserTools') ||
+            document.querySelector('#headerProfile') || document.querySelector('#columnA');
+        if (!target || document.getElementById('my-staff-sync-btn')) return;
 
-        const targetArea = document.querySelector('#browserTools') ||
-            document.querySelector('#headerProfile') ||
-            document.querySelector('#columnA');
-
-        if (!targetArea || document.getElementById('my-staff-sync-btn')) return;
-
-        const btn = document.createElement('a');
+        const btn = document.createElement('button');
+        btn.type = 'button';
         btn.id = 'my-staff-sync-btn';
-        btn.innerHTML = '🔄 同步收藏的现实人物';
-
-        if (targetArea.id === 'columnA') {
-            targetArea.insertBefore(btn, targetArea.firstChild);
-        } else {
-            targetArea.appendChild(btn);
-        }
+        const label = '🔄 同步收藏的现实人物';
+        btn.textContent = label;
+        if (target.id === 'columnA') target.prepend(btn);
+        else target.append(btn);
 
         btn.onclick = async () => {
-            if (btn.classList.contains('loading')) return;
-
-
-            if (!confirm('使用 API 同步收藏的现实人物？')) return;
-
+            if (btn.disabled || !confirm('使用 API 同步收藏的现实人物？')) return;
+            btn.disabled = true;
             btn.classList.add('loading');
-            btn.innerHTML = '⏳ 同步中...';
-
+            btn.textContent = '⏳ 同步中...';
             try {
-                const persons = await fetchPersonCollectionsAPI(username);
-                if (persons.length > 0) {
-                    save(persons);
-                    btn.innerHTML = `✅ 完成 (${persons.length}人)`;
-                } else {
-                    btn.innerHTML = `⚠️ 未找到/列表为空`;
-                }
-            } catch (e) {
-                console.error(e);
-                btn.innerHTML = '❌ 失败';
+                const ids = await sync(username, key, true);
+                btn.textContent = `✅ 完成 (${ids.length}人)`;
+            } catch (error) {
+                console.error('[现实人物收藏高亮] 同步失败', error);
+                btn.textContent = '❌ 同步失败，缓存未更新';
             } finally {
                 setTimeout(() => {
+                    btn.disabled = false;
                     btn.classList.remove('loading');
-                    btn.innerHTML = '🔄 同步收藏的现实人物';
+                    btn.textContent = label;
                 }, 3000);
             }
         };
     }
 
-    // 高亮逻辑
-    function runHighlight() {
-        if (!location.pathname.match(/\/subject\/\d+/)) return;
+    function initSubject(username, key) {
+        const cache = loadCache(key);
+        let favorites;
+        const originalTitles = new WeakMap();
 
-        const list = load();
-        if (list.length === 0) return;
-        const set = new Set(list);
+        function highlight(link) {
+            const id = link.pathname?.match(/^\/person\/(\d+)\/?$/)?.[1];
+            const favorite = id && HOSTS.has(link.hostname) && favorites.has(Number(id));
+            if (favorite && !link.classList.contains(HIGHLIGHT)) {
+                originalTitles.set(link, link.getAttribute('title'));
+                link.classList.add(HIGHLIGHT);
+                link.title = '[已收藏] ' + (link.title || link.textContent.trim());
+            } else if (!favorite && link.classList.contains(HIGHLIGHT)) {
+                link.classList.remove(HIGHLIGHT);
+                const title = originalTitles.get(link);
+                if (title == null) link.removeAttribute('title');
+                else link.title = title;
+                originalTitles.delete(link);
+            }
+        }
 
-        const targets = document.querySelectorAll('#infobox a, .badge_actor a, .crt_cast a, .prsn_info a');
+        function refresh(ids) {
+            favorites = new Set(ids);
+            document.querySelectorAll(TARGETS).forEach(highlight);
+        }
 
-        targets.forEach(a => {
-            if (a.classList.contains('is-my-favorite-staff')) return;
-            const currentName = formatName(a.innerText);
-            if (currentName && set.has(currentName)) {
-                a.classList.add('is-my-favorite-staff');
-                a.title = "[已收藏] " + currentName;
+        refresh(cache.ids);
+        window.addEventListener('storage', event => {
+            if (event.key === key || event.key === null) refresh(loadCache(key).ids);
+        });
+
+        const observer = new MutationObserver(records => {
+            if (!favorites.size) return;
+            for (const record of records) {
+                if (record.type === 'attributes') {
+                    if (record.target.matches(TARGETS) || record.target.classList.contains(HIGHLIGHT)) {
+                        highlight(record.target);
+                    }
+                    continue;
+                }
+                for (const node of record.addedNodes) {
+                    if (node.nodeType !== Node.ELEMENT_NODE) continue;
+                    if (node.matches(TARGETS)) highlight(node);
+                    node.querySelectorAll(TARGETS).forEach(highlight);
+                }
             }
         });
+        observer.observe(document.body, { childList: true, subtree: true, attributeFilter: ['href'] });
+
+        if (!isFresh(cache)) {
+            sync(username, key).then(refresh).catch(error => {
+                console.warn('[现实人物收藏高亮] 自动更新失败，缓存未更新', error);
+            });
+        }
     }
 
-    // 启动
-    initSync();
-    autoUpdateCache();
+    function init() {
+        const username = getUsername();
+        if (!username) return;
+        if (profile && profile[1] !== username && profile[1] !== String(window.CHOBITS_UID || '')) return;
+
+        const style = document.createElement('style');
+        style.textContent = CSS;
+        document.head.appendChild(style);
+
+        const key = `bgm_my_staff_ids:${username}`;
+        if (isSubject) initSubject(username, key);
+        else initSyncButton(username, key);
+    }
+
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, { once: true });
+    else init();
 })();
